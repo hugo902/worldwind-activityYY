@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NASA WorldWind – Rörelse/aktivitet under ett år</title>
+  <style>
+    html, body { height: 100%; margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; }
+    #app { display: grid; grid-template-rows: auto 1fr auto; height: 100%; }
+    header { padding: .75rem 1rem; background: #0b1220; color: #fff; display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; }
+    header h1 { font-size: 1rem; font-weight: 600; margin: 0; }
+    header .controls { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+    header label { font-size: .9rem; opacity: .9; }
+    header input, header select, header button { padding: .35rem .5rem; border-radius: .5rem; border: 1px solid #3a4660; background: #111a2f; color: #fff; }
+    header button { cursor: pointer; }
+    header button:disabled { opacity: .6; cursor: not-allowed; }
+    #canvas { width: 100%; height: 100%; display: block; }
+    footer { padding: .5rem 1rem; background: #0b1220; color: #cbd5e1; font-size: .85rem; display: flex; gap: 1rem; align-items: center; }
+    .range { width: 320px; accent-color: #60a5fa; }
+    .pill { padding: .2rem .5rem; border-radius: 999px; background: #111a2f; border: 1px solid #3a4660; }
+    .legend { display: flex; align-items: center; gap: .5rem; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; background: #60a5fa; }
+  </style>
+  <!-- WorldWind minified build -->
+  <script src="https://worldwind.arc.nasa.gov/web/worldwind.min.js"></script>
+</head>
+<body>
+  <div id="app">
+    <header>
+      <h1>NASA WorldWind – Årsvis aktivitet (jordbävningar)</h1>
+      <div class="controls">
+        <label>År:
+          <input id="yearInput" type="number" min="1900" max="2100" step="1" />
+        </label>
+        <label>Min magnitud:
+          <select id="magMin">
+            <option value="2.5">≥ 2.5</option>
+            <option value="4" selected>≥ 4.0 (snabbare)</option>
+            <option value="5">≥ 5.0</option>
+            <option value="6">≥ 6.0</option>
+          </select>
+        </label>
+        <button id="loadBtn">Hämta år</button>
+        <button id="playBtn" disabled>Spela ▶</button>
+        <button id="pauseBtn" disabled>Pausa ⏸</button>
+        <label>Hastighet:
+          <select id="speed">
+            <option value="1">1x</option>
+            <option value="2" selected>2x</option>
+            <option value="5">5x</option>
+            <option value="10">10x</option>
+          </select>
+        </label>
+      </div>
+    </header>
+
+    <canvas id="canvas"></canvas>
+
+    <footer>
+      <input id="timeline" class="range" type="range" min="0" max="100" step="1" value="0" disabled />
+      <span id="dateLabel" class="pill">–</span>
+      <span class="legend"><span class="dot"></span> Punktstorlek ≈ magnitud</span>
+      <span class="pill">Datakälla: USGS (FDSN)</span>
+    </footer>
+  </div>
+
+  <script>
+    // --- WorldWind init ---
+    const wwd = new WorldWind.WorldWindow("canvas");
+    wwd.addLayer(new WorldWind.BMNGOneImageLayer());
+    wwd.addLayer(new WorldWind.BMNGLandsatLayer());
+    wwd.addLayer(new WorldWind.CompassLayer());
+    wwd.addLayer(new WorldWind.CoordinatesDisplayLayer(wwd));
+    wwd.addLayer(new WorldWind.ViewControlsLayer(wwd));
+
+    const quakesLayer = new WorldWind.RenderableLayer("Jordbävningar");
+    wwd.addLayer(quakesLayer);
+
+    // --- UI elements ---
+    const yearInput = document.getElementById('yearInput');
+    const magMinSel = document.getElementById('magMin');
+    const loadBtn = document.getElementById('loadBtn');
+    const playBtn = document.getElementById('playBtn');
+    const pauseBtn = document.getElementById('pauseBtn');
+    const speedSel = document.getElementById('speed');
+    const timeline = document.getElementById('timeline');
+    const dateLabel = document.getElementById('dateLabel');
+
+    // Förifyll nuvarande år
+    const now = new Date();
+    yearInput.value = now.getUTCFullYear() - 1; // föreslå föregående år (komplett)
+
+    // State
+    let events = []; // {time, lat, lon, mag}
+    let tIndex = 0; // position på tidslinjen
+    let playing = false;
+    let timer = null;
+
+    // Hjälp: skapa placemark med storlek efter magnitud
+    function makePlacemark(lat, lon, mag) {
+      const pos = new WorldWind.Position(lat, lon, 0);
+      const attrs = new WorldWind.PlacemarkAttributes(null);
+      attrs.imageScale = Math.max(0.4, Math.min(2.5, (mag || 2) / 2.5));
+      attrs.imageColor = new WorldWind.Color(0.35, 0.6, 1, 0.85);
+      attrs.imageOffset = new WorldWind.Offset(WorldWind.OFFSET_FRACTION, 0.5, WorldWind.OFFSET_FRACTION, 0.5);
+      attrs.imageSource = WorldWind.configuration.baseUrl + "images/pushpins/plain-blue.png";
+      const pm = new WorldWind.Placemark(pos, false, attrs);
+      pm.altitudeMode = WorldWind.CLAMP_TO_GROUND;
+      return pm;
+    }
+
+    // Hämta USGS-data för ett år (med magnitudfilter) via FDSN API
+    async function fetchYear(year, minMag) {
+      const start = `${year}-01-01`;
+      const end = `${year}-12-31`;
+      const url = new URL('https://earthquake.usgs.gov/fdsnws/event/1/query');
+      url.searchParams.set('format', 'geojson');
+      url.searchParams.set('starttime', start);
+      url.searchParams.set('endtime', end);
+      url.searchParams.set('minmagnitude', String(minMag));
+      url.searchParams.set('orderby', 'time-asc');
+      // Begränsa maxantalet vid extremt aktiva år
+      url.searchParams.set('limit', '20000');
+
+      const res = await fetch(url.toString());
+      if (!res.ok) throw new Error('Kunde inte hämta USGS-data');
+      const data = await res.json();
+      const evts = (data.features || []).map(f => ({
+        time: new Date(f.properties.time),
+        lat: f.geometry.coordinates[1],
+        lon: f.geometry.coordinates[0],
+        mag: f.properties.mag || 0
+      }));
+      return evts;
+    }
+
+    function resetPlayback() {
+      tIndex = 0;
+      timeline.value = 0;
+      quakesLayer.removeAllRenderables();
+      wwd.redraw();
+      dateLabel.textContent = '–';
+    }
+
+    function updateDateLabel(date) {
+      const y = date.getUTCFullYear();
+      const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+      const d = String(date.getUTCDate()).padStart(2, '0');
+      dateLabel.textContent = `${y}-${m}-${d}`;
+    }
+
+    function stepTo(index) {
+      if (!events.length) return;
+      const clamped = Math.max(0, Math.min(index, events.length - 1));
+      // Lägg till nya renderables från nuvarande tIndex upp till clamped
+      const start = Math.min(tIndex, clamped);
+      const end = Math.max(tIndex, clamped);
+      for (let i = start; i <= end; i++) {
+        const e = events[i];
+        const pm = makePlacemark(e.lat, e.lon, e.mag);
+        quakesLayer.addRenderable(pm);
+      }
+      tIndex = clamped;
+      timeline.value = Math.round((tIndex / (events.length - 1)) * 100);
+      updateDateLabel(events[tIndex].time);
+      wwd.redraw();
+    }
+
+    function play() {
+      if (!events.length || playing) return;
+      playing = true;
+      playBtn.disabled = true;
+      pauseBtn.disabled = false;
+      const speed = Number(speedSel.value);
+      timer = setInterval(() => {
+        const stepSize = Math.ceil(1 * speed); // lägg till X händelser per tick
+        const next = tIndex + stepSize;
+        if (next >= events.length - 1) {
+          stepTo(events.length - 1);
+          pause();
+        } else {
+          stepTo(next);
+        }
+      }, 50);
+    }
+
+    function pause() {
+      playing = false;
+      playBtn.disabled = false;
+      pauseBtn.disabled = true;
+      if (timer) clearInterval(timer);
+      timer = null;
+    }
+
+    // Event handlers
+    loadBtn.addEventListener('click', async () => {
+      pause();
+      resetPlayback();
+      loadBtn.disabled = true;
+      playBtn.disabled = true;
+      dateLabel.textContent = 'Hämtar…';
+      try {
+        const year = Number(yearInput.value);
+        const minMag = Number(magMinSel.value);
+        events = await fetchYear(year, minMag);
+        if (!events.length) {
+          dateLabel.textContent = 'Inga händelser hittades';
+          return;
+        }
+        timeline.disabled = false;
+        playBtn.disabled = false;
+        dateLabel.textContent = 'Klar – tryck Spela';
+        // Hoppa kameran ungefär till första händelsen
+        const e0 = events[0];
+        wwd.navigator.lookAtLocation.latitude = e0.lat;
+        wwd.navigator.lookAtLocation.longitude = e0.lon;
+        wwd.navigator.range = 4e6;
+        wwd.redraw();
+      } catch (err) {
+        console.error(err);
+        dateLabel.textContent = 'Fel vid hämtning';
+      } finally {
+        loadBtn.disabled = false;
+      }
+    });
+
+    playBtn.addEventListener('click', play);
+    pauseBtn.addEventListener('click', pause);
+
+    timeline.addEventListener('input', () => {
+      if (!events.length) return;
+      const idx = Math.round((timeline.value / 100) * (events.length - 1));
+      // Rensa och rita om upp till idx (snabbare för enkla demo)
+      quakesLayer.removeAllRenderables();
+      tIndex = 0;
+      stepTo(idx);
+    });
+
+    // Ladda direkt för föreslaget år
+    (async () => {
+      // Automatisk initial laddning
+      try {
+        const year = Number(yearInput.value);
+        const minMag = Number(magMinSel.value);
+        dateLabel.textContent = 'Hämtar…';
+        events = await fetchYear(year, minMag);
+        if (events.length) {
+          timeline.disabled = false;
+          playBtn.disabled = false;
+          dateLabel.textContent = 'Klar – tryck Spela';
+        } else {
+          dateLabel.textContent = 'Inga händelser hittades';
+        }
+      } catch (e) {
+        dateLabel.textContent = 'Fel vid hämtning';
+      }
+    })();
+  </script>
+</body>
+</html>
